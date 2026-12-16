@@ -1,0 +1,160 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ─────────────────────────────────────────────
+    // HELPER FUNCTIONS
+    // ─────────────────────────────────────────────
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isSuperAdmin() {
+      return isSignedIn() && request.auth.uid == "sG24E6ELmMd005F0zpIErzc74Ix2";
+    }
+
+    function isOwner(restaurantId) {
+      return isSignedIn() && request.auth.uid == restaurantId;
+    }
+
+    function isItemOwner() {
+      return isSignedIn() && request.auth.uid == resource.data.restaurantId;
+    }
+
+    function isCreatingAsOwner() {
+      return isSignedIn() && request.auth.uid == request.resource.data.restaurantId;
+    }
+
+    function isValidTablePin(data, mode) {
+      let secretsPath = /databases/$(database)/documents/restaurants/$(data.restaurantId)/private/secrets;
+      let secretsData = exists(secretsPath) ? get(secretsPath).data : {};
+      let rawPins = secretsData.get('pins', {});
+      let pinsMap = rawPins is map ? rawPins : {};
+      let expectedPin = (data.tableId in pinsMap) ? pinsMap[data.tableId] : '';
+      return mode != 'pin' || (
+        expectedPin is string
+        && expectedPin != ''
+        && data.get('table_pin', '') == expectedPin
+      );
+    }
+
+    // Unauthenticated guests can write orders/service requests ONLY when:
+    // 1. The restaurant is currently accepting orders (`is_accepting_orders != false`),
+    // 2. The opaque table token matches `tables[tableId].token` (or legacy URLs enabled),
+    // 3. The table is unlocked by staff (`is_open == true`) when required by `table_security_mode`, and
+    // 4. The 4-digit `table_pin` matches `private/secrets.pins[tableId]` when mode == "pin".
+    function isValidTableWrite(data) {
+      let rest = get(/databases/$(database)/documents/restaurants/$(data.restaurantId)).data;
+      let mode = rest.get('table_security_mode', 'pin');
+      let rawTables = rest.get('tables', {});
+      let tablesMap = rawTables is map ? rawTables : {};
+      let rawTbl = (data.tableId in tablesMap) ? tablesMap[data.tableId] : {};
+      let tbl = rawTbl is map ? rawTbl : {};
+      let expectedToken = tbl.get('token', '');
+      let tokenOk = (
+        expectedToken is string
+        && expectedToken != ''
+        && data.get('table_token', '') == expectedToken
+      ) || rest.get('allow_legacy_table_urls', false) == true;
+
+      return data.restaurantId is string
+        && data.tableId is string
+        && rest.get('is_accepting_orders', true) != false
+        && tokenOk
+        && (mode == 'open' || tbl.get('is_open', false) == true)
+        && isValidTablePin(data, mode);
+    }
+
+    // ─────────────────────────────────────────────
+    // RESTAURANTS
+    // ─────────────────────────────────────────────
+    match /restaurants/{restaurantId} {
+      allow read: if true;
+      allow create, update, delete: if isOwner(restaurantId);
+
+      match /menu/{itemId} {
+        allow read: if true;
+        allow write: if isOwner(restaurantId);
+      }
+
+      match /private/secrets {
+        allow read, write: if isOwner(restaurantId);
+      }
+    }
+
+    // ─────────────────────────────────────────────
+    // MENU ITEMS (legacy root collection)
+    // ─────────────────────────────────────────────
+    match /menu_items/{itemId} {
+      allow read: if true;
+      allow create: if isCreatingAsOwner();
+      allow update, delete: if isItemOwner();
+    }
+
+    // ─────────────────────────────────────────────
+    // ORDERS
+    // ─────────────────────────────────────────────
+    match /orders/{orderId} {
+      allow read: if true;
+
+      allow create: if request.resource.data.restaurantId is string
+                    && request.resource.data.tableId is string
+                    && request.resource.data.status == "pending"
+                    && request.resource.data.is_archived == false
+                    && request.resource.data.items is list
+                    && request.resource.data.items.size() > 0
+                    && request.resource.data.total_amount is number
+                    && request.resource.data.total_amount >= 0
+                    && isValidTableWrite(request.resource.data);
+
+      allow update: if isItemOwner()
+                    || (
+                      resource.data.status == "pending"
+                      && request.resource.data.status == "cancelled"
+                      && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'cancelled_at'])
+                      && isValidTableWrite(resource.data)
+                    );
+
+      allow delete: if isSignedIn() && request.auth.uid == resource.data.restaurantId;
+    }
+
+    // ─────────────────────────────────────────────
+    // SERVICE REQUESTS (waiter calls, bill requests)
+    // ─────────────────────────────────────────────
+    match /service_requests/{reqId} {
+      allow read: if true;
+
+      allow create: if request.resource.data.restaurantId is string
+                    && request.resource.data.tableId is string
+                    && request.resource.data.status == "pending"
+                    && isValidTableWrite(request.resource.data);
+
+      allow update: if isItemOwner();
+      allow delete: if false;
+    }
+
+    // ─────────────────────────────────────────────
+    // ANALYTICS
+    // ─────────────────────────────────────────────
+    match /analytics/{docId} {
+      allow read, write: if isSignedIn() && request.auth.uid == resource.data.restaurantId;
+    }
+
+    // ─────────────────────────────────────────────
+    // LEADS (Sales inquiries from landing page)
+    // ─────────────────────────────────────────────
+    match /leads/{leadId} {
+      allow create: if true;
+      allow read, write: if isSuperAdmin();
+    }
+
+    // ─────────────────────────────────────────────
+    // SUPER ADMIN BYPASS
+    // ─────────────────────────────────────────────
+    match /{document=**} {
+      allow read, write: if isSuperAdmin();
+    }
+  }
+}
